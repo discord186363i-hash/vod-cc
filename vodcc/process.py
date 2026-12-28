@@ -258,4 +258,6 @@ def describe(analysis: Analysis) -> str:
     else:
         change = f"{analysis.saving:.0%} 감소"
     text = f"{sizes} ({change}), 화질 {score}, 예상 시간 {format_time(analysis.predicted_seconds)}"
+    if not analysis.target_met:
+        text += " · 목표 화질에 조금 못 미칩니다"
     return text if analysis.worthwhile else text + " · 원본 유지를 권합니다"

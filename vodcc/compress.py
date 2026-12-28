@@ -196,7 +196,9 @@ def _try_crf(info: MediaInfo, settings: Settings, crf: int, samples: list[tuple[
 
 def _score(encoded: Path, section: list[str], index: int, use_vmaf: bool,
            cancel: CancelToken | None) -> float:
-    prepare = "format=yuv420p10le,setpts=PTS-STARTPTS"
+    # 시간이 아니라 순서로 프레임을 맞춘다. MKV는 시간을 1/1000초로 반올림해서,
+    # 시간으로 맞추면 24fps 같은 영상에서 옆 프레임과 비교되어 점수가 크게 떨어진다.
+    prepare = "format=yuv420p10le,settb=1/1000,setpts=N"
     metric = "libvmaf=n_threads=4" if use_vmaf else "ssim"
     log, _ = ffmpeg.run([
         "-i", str(encoded), *section, "-filter_complex",

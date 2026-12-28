@@ -136,6 +136,17 @@ def test_prediction_is_close(tmp_path):
     assert result.output_size == pytest.approx(analysis.predicted_size, rel=0.25)
 
 
+@pytest.mark.parametrize("rate", ["24", "24000/1001", "30000/1001"])
+def test_score_compares_matching_frames(tmp_path, rate):
+    """거의 손실 없이 압축했다면 어떤 프레임 속도에서도 점수가 높아야 한다."""
+    video = make_video(tmp_path / "a.mp4", "-r", rate, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12",
+                       "-c:a", "aac")
+    vmaf = ffmpeg.has_filter("libvmaf")
+    score, _, _ = compress._try_crf(probe(video), Settings(mode="compress", speed="fast"), 14, [(1.0, 3.0)],
+                                    vmaf, tmp_path, None, lambda done: None)
+    assert score > (97 if vmaf else 0.985)
+
+
 def test_already_small_video_is_kept(tmp_path):
     small = make_video(tmp_path / "작은.mp4", "-c:v", "libx265", "-crf", "40", "-x265-params", "log-level=error",
                        "-c:a", "aac")
