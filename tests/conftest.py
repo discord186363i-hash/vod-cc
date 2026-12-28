@@ -46,6 +46,13 @@ def make_video(path: Path, *args: str, seconds: int = 6) -> Path:
     return path
 
 
+@pytest.fixture(autouse=True)
+def private_log(tmp_path_factory, monkeypatch):
+    folder = tmp_path_factory.mktemp("logs")
+    monkeypatch.setenv("VODCC_LOG_DIR", str(folder))
+    return folder
+
+
 @pytest.fixture
 def video(tmp_path):
     return make_video(tmp_path / "영상 [테스트]'1화.mp4")

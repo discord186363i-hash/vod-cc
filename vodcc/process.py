@@ -5,13 +5,14 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from vodcc import compress, ffmpeg, subtitles
-from vodcc.compress import Analysis
+from vodcc.compress import Analysis, format_change, format_score, format_size
 from vodcc.ffmpeg import CancelToken, MediaInfo, VodccError
 from vodcc.options import Settings
 from vodcc.pairing import Job
@@ -40,40 +41,53 @@ class NothingToDo(VodccError):
 
 
 def process(job: Job, settings: Settings, on_progress: Progress | None = None,
-            cancel: CancelToken | None = None, analysis: Analysis | None = None) -> Result:
+            cancel: CancelToken | None = None, analysis: Analysis | None = None,
+            log: Callable[[str], None] | None = None) -> Result:
     report = on_progress or (lambda stage, done: None)
+    log = log or (lambda line: None)
+    began = time.monotonic()
     report("파일 확인", 0.0)
-    info = ffmpeg.probe(job.video, cancel)
+    info = ffmpeg.probe(job.video.absolute(), cancel)
     if not info.videos:
         raise VodccError(f"영상이 들어 있지 않은 파일입니다: {job.video.name}")
+    video = info.videos[0]
+    log(f"원본: {format_size(info.size)}, {_clock(info.duration)}, "
+        f"{video.get('width')}x{video.get('height')} {video.get('codec_name', '')}")
 
     warnings: list[str] = []
     tracks: list[Track] = []
     if settings.merges:
         for source in job.subtitles:
-            tracks += subtitles.load(source)
+            found = subtitles.load(source)
+            tracks += found
+            for track in found:
+                log(f"자막: {source.path.name} · {track.title} · {track.cues}개 문장")
         if not tracks and settings.mode == "merge":
             raise VodccError("넣을 자막이 없습니다. 자막 파일을 추가해 주세요.")
         if not tracks:
             warnings.append("짝이 맞는 자막이 없어 용량만 줄였습니다.")
-        if settings.container == "mp4" and any(track.format == "ass" for track in tracks):
-            warnings.append("MP4라서 자막의 글꼴·색·위치가 단순해집니다. 유지하려면 MKV를 고르세요.")
+    burn = tracks[0] if tracks and settings.burns else None
+    soft = tracks[1:] if burn else tracks
+    if settings.container == "mp4" and any(track.format == "ass" for track in soft):
+        warnings.append("MP4라서 자막의 글꼴·색·위치가 단순해집니다. 유지하려면 MKV를 고르세요.")
 
     crf = None
     if settings.compresses:
         if analysis is None:
-            analysis = compress.analyze(info, settings, cancel, lambda done: report("화질 확인", done))
+            analysis = compress.analyze(info, settings, cancel, lambda done: report("화질 확인", done), log)
+        log(f"선택: 압축 강도 {analysis.crf} · {describe(analysis)}")
         if not analysis.worthwhile and settings.skip_small == "skip":
             if not tracks:
                 raise NothingToDo("압축해도 거의 줄지 않아 건너뛰었습니다. 원본을 그대로 쓰세요.")
-            warnings.append("압축해도 거의 줄지 않아 원본 화질 그대로 자막만 합쳤습니다.")
+            warnings.append("압축해도 거의 줄지 않아 용량 줄이기는 빼고 자막만 넣었습니다.")
         else:
             crf = analysis.crf
-            warnings += compress.warnings_for(info)
             if not analysis.target_met:
                 warnings.append("이 영상은 목표 화질 점수에 조금 못 미칩니다. 결과를 확인해 주세요.")
+    if crf is not None or burn:
+        warnings += compress.warnings_for(info)
 
-    folder = settings.output_dir or job.video.parent
+    folder = (settings.output_dir or job.video.parent).absolute()
     try:
         folder.mkdir(parents=True, exist_ok=True)
         free = shutil.disk_usage(folder).free
@@ -87,33 +101,85 @@ def process(job: Job, settings: Settings, on_progress: Progress | None = None,
     partial = folder / f".vodcc-{uuid.uuid4().hex[:8]}.{settings.container}"
     try:
         with tempfile.TemporaryDirectory(prefix="vodcc-") as temp:
-            command, subtitle_count, notes = build_command(info, tracks, settings, crf, Path(temp), partial)
-            stage = "압축" if crf is not None else "합치기"
-            ffmpeg.run(command, duration=info.duration, cancel=cancel,
-                       on_progress=lambda done: report(stage, done))
+
+            def build(crf: int | None) -> tuple[int, list[str]]:
+                command, count, notes = build_command(info, soft, settings, crf, Path(temp), partial, burn)
+                if crf is not None:
+                    stage = "압축"
+                else:
+                    stage = "자막 새기기" if burn else "합치기"
+                ffmpeg.run(command, duration=info.duration, cancel=cancel, cwd=Path(temp),
+                           on_progress=_size_logger(stage, info.size, report, log))
+                return count, notes
+
+            subtitle_count, notes = build(crf)
             size = partial.stat().st_size
-            if crf is not None and size >= info.size and settings.skip_small == "skip":
+            if crf is not None and not burn and size >= info.size and settings.skip_small == "skip":
+                log(f"압축 결과가 원본보다 큼: {format_change(info.size, size)}")
                 if not tracks:
                     raise NothingToDo("압축한 결과가 원본보다 커서 저장하지 않았습니다. 원본을 그대로 쓰세요.")
                 warnings.append("압축한 결과가 원본보다 커서 원본 화질 그대로 자막만 합쳤습니다.")
                 crf = None
-                command, subtitle_count, notes = build_command(
-                    info, tracks, settings, None, Path(temp), partial)
-                ffmpeg.run(command, duration=info.duration, cancel=cancel,
-                           on_progress=lambda done: report("합치기", done))
+                subtitle_count, notes = build(None)
             warnings += notes
         report("결과 검사", 0.0)
         verify(info, partial, subtitle_count, cancel)
-        name = job.video.stem + ("_자막포함" if tracks else "") + ("_압축" if crf is not None else "")
+        name = job.video.stem
+        if tracks:
+            name += "_자막새김" if burn else "_자막포함"
+        if crf is not None:
+            name += "_압축"
         output = _publish(partial, folder, name, settings.container)
     finally:
         partial.unlink(missing_ok=True)
+    result = Result(output, info.size, output.stat().st_size, crf is not None, len(tracks), warnings)
+    if burn and result.output_size > info.size * 1.1:
+        warnings.append("자막을 새기느라 영상을 다시 만들어 용량이 커졌습니다. 줄이려면 작업을 "
+                        "'자막 합치기 + 용량 줄이기'로 바꿔 보세요.")
+    for warning in warnings:
+        log(f"참고: {warning}")
+    log(f"완료: {output.name}")
+    log(f"용량: {format_change(info.size, result.output_size)}, 걸린 시간 {_clock(time.monotonic() - began)}")
     report("완료", 1.0)
-    return Result(output, info.size, output.stat().st_size, crf is not None, len(tracks), warnings)
+    return result
+
+
+def _size_logger(stage: str, original: int, report: Progress,
+                 log: Callable[[str], None]) -> Callable[[float, int], None]:
+    """진행률을 알리고, 10%마다 용량이 어떻게 되어 가는지 기록한다."""
+    logged = 0
+
+    def update(done: float, written: int) -> None:
+        nonlocal logged
+        report(stage, done)
+        step = int(done * 10)
+        if step > logged and written:
+            logged = step
+            # 앞부분만으로는 최종 크기를 가늠하기 어려워 어디까지나 예상이다.
+            log(f"{stage} {done:4.0%} · 지금까지 {format_size(written)} · "
+                f"예상 최종 {format_change(original, int(written / done))}")
+
+    return update
+
+
+# 글꼴 이름이 없는 자막(SRT·SMI·VTT)을 새길 때의 모양. 글꼴이 없는 컴퓨터에서는 비슷한 글꼴로 대신한다.
+_BURN_STYLE = "FontName=Malgun Gothic,FontSize=17,Outline=1.2,Shadow=0.4,MarginV=14"
+
+
+def _burn_filter(track: Track, info: MediaInfo, temp: Path) -> str:
+    """자막을 화면에 그리는 필터. FFmpeg를 temp 폴더에서 실행해 경로의 특수문자 문제를 피한다."""
+    name = f"burn.{track.format}"
+    (temp / name).write_text(track.text, encoding="utf-8", newline="\n")
+    if track.format == "ass":
+        return f"subtitles={name}"
+    style = _BURN_STYLE
+    if compress.is_hdr(info):
+        style += ",PrimaryColour=&H00A0A0A0"  # HDR에서 순백색은 눈부시게 밝다
+    return f"subtitles={name}:force_style='{style}'"
 
 
 def build_command(info: MediaInfo, tracks: list[Track], settings: Settings, crf: int | None,
-                  temp: Path, output: Path) -> tuple[list[str], int, list[str]]:
+                  temp: Path, output: Path, burn: Track | None = None) -> tuple[list[str], int, list[str]]:
     """FFmpeg 인자, 결과에 들어갈 자막 수, 안내 문구를 만든다."""
     mp4 = settings.container == "mp4"
     notes: list[str] = []
@@ -122,22 +188,24 @@ def build_command(info: MediaInfo, tracks: list[Track], settings: Settings, crf:
     codecs: list[str] = []
 
     # 영상
-    videos = info.videos if crf is None else info.videos[:1]
-    for number, stream in enumerate(videos):
-        maps += ["-map", f"0:{stream['index']}"]
-        if crf is not None:
-            continue
-        name = stream.get("codec_name", "")
-        if mp4 and name not in _MP4_VIDEO:
-            raise VodccError(f"이 영상({name})은 MP4에 그대로 넣을 수 없습니다. 저장 형식을 MKV로 바꾸거나 "
-                             "용량 줄이기를 함께 선택해 주세요.")
-        codecs += [f"-c:v:{number}", "copy"]
-        if mp4 and name == "hevc":
-            codecs += [f"-tag:v:{number}", "hvc1"]
-        if name == "mpeg4" and info.path.suffix.lower() in (".avi", ".divx"):
-            codecs += [f"-bsf:v:{number}", "mpeg4_unpack_bframes"]
-    if crf is not None:
-        codecs += compress.video_args(info, settings, crf)
+    if crf is not None or burn:
+        maps += ["-map", f"0:{info.videos[0]['index']}"]
+        codecs += (compress.video_args(info, settings, crf) if crf is not None
+                   else compress.burn_args(info, settings))
+        if burn:
+            codecs += ["-vf", _burn_filter(burn, info, temp)]
+    else:
+        for number, stream in enumerate(info.videos):
+            maps += ["-map", f"0:{stream['index']}"]
+            name = stream.get("codec_name", "")
+            if mp4 and name not in _MP4_VIDEO:
+                raise VodccError(f"이 영상({name})은 MP4에 그대로 넣을 수 없습니다. 저장 형식을 MKV로 바꾸거나 "
+                                 "용량 줄이기를 함께 선택해 주세요.")
+            codecs += [f"-c:v:{number}", "copy"]
+            if mp4 and name == "hevc":
+                codecs += [f"-tag:v:{number}", "hvc1"]
+            if name == "mpeg4" and info.path.suffix.lower() in (".avi", ".divx"):
+                codecs += [f"-bsf:v:{number}", "mpeg4_unpack_bframes"]
     if len(info.videos) != len(info.of_type("video")):
         notes.append("파일에 들어 있던 표지 그림은 빠졌습니다.")
 
@@ -158,7 +226,14 @@ def build_command(info: MediaInfo, tracks: list[Track], settings: Settings, crf:
 
     # 새 자막을 먼저, 원래 있던 자막을 그 뒤에 둔다.
     count = 0
-    autoshow = settings.autoshow == "on"
+    autoshow = settings.autoshow == "on" and not burn  # 새긴 자막과 겹쳐 보이지 않게 한다
+    existing = info.subtitles if settings.existing == "keep" else []
+    # MP4는 자막이 있으면 하나를 반드시 켠 상태로 저장한다.
+    if mp4 and burn and (tracks or existing):
+        notes.append("MP4에서는 새긴 자막과 겹쳐 보일 수 있어 나머지 자막은 뺐습니다. 함께 두려면 MKV를 고르세요.")
+        tracks, existing = [], []
+    elif mp4 and tracks and settings.autoshow == "off":
+        notes.append("MP4는 자막을 꺼진 상태로 저장할 수 없어 켜진 채로 넣었습니다. 끄려면 MKV를 고르세요.")
     for track in tracks:
         path = temp / f"subtitle{count}.{track.format}"
         path.write_text(track.text, encoding="utf-8", newline="\n")
@@ -175,7 +250,7 @@ def build_command(info: MediaInfo, tracks: list[Track], settings: Settings, crf:
                    f"-disposition:s:{count}", "default" if autoshow and count == 0 else "0"]
         count += 1
 
-    for stream in info.subtitles if settings.existing == "keep" else []:
+    for stream in existing:
         name = stream.get("codec_name", "")
         if name in _TEXT_SUBTITLES:
             codec = "mov_text" if mp4 else ("srt" if name in ("mov_text", "text") else "copy")
@@ -187,7 +262,7 @@ def build_command(info: MediaInfo, tracks: list[Track], settings: Settings, crf:
             continue
         maps += ["-map", f"0:{stream['index']}"]
         codecs += [f"-c:s:{count}", codec]
-        if tracks:
+        if tracks or burn:
             # 새 자막과 기본값이 겹치지 않게 '기본' 표시만 지운다.
             flags = [flag for flag, on in stream.get("disposition", {}).items() if on and flag != "default"]
             codecs += [f"-disposition:s:{count}", "+".join(flags) or "0"]
@@ -234,12 +309,11 @@ def _publish(partial: Path, folder: Path, name: str, extension: str) -> Path:
         number += 1
 
 
-def format_size(size: float) -> str:
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024 or unit == "GB":
-            return f"{size:.0f} {unit}" if unit in ("B", "KB") else f"{size:.1f} {unit}"
-        size /= 1024
-    raise AssertionError
+def _clock(seconds: float) -> str:
+    seconds = round(seconds)
+    hours, minutes, seconds = seconds // 3600, seconds // 60 % 60, seconds % 60
+    return " ".join(part for part in (f"{hours}시간" if hours else "", f"{minutes}분" if minutes else "",
+                                      f"{seconds}초" if seconds or not (hours or minutes) else "") if part)
 
 
 def format_time(seconds: float) -> str:
@@ -251,13 +325,9 @@ def format_time(seconds: float) -> str:
 
 def describe(analysis: Analysis) -> str:
     """예상 결과를 한 줄로 설명한다."""
-    score = f"{analysis.score:.1f}점" if analysis.metric == "VMAF" else f"SSIM {analysis.score:.3f}"
-    sizes = f"{format_size(analysis.original_size)} → 약 {format_size(analysis.predicted_size)}"
-    if analysis.saving < 0:
-        change = "오히려 커짐"
-    else:
-        change = f"{analysis.saving:.0%} 감소"
-    text = f"{sizes} ({change}), 화질 {score}, 예상 시간 {format_time(analysis.predicted_seconds)}"
+    text = (f"예상 {format_change(analysis.original_size, analysis.predicted_size)}, "
+            f"{format_score(analysis.metric, analysis.score)}, "
+            f"예상 시간 {format_time(analysis.predicted_seconds)}")
     if not analysis.target_met:
         text += " · 목표 화질에 조금 못 미칩니다"
     return text if analysis.worthwhile else text + " · 원본 유지를 권합니다"

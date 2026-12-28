@@ -6,11 +6,11 @@ import argparse
 import sys
 from pathlib import Path
 
-from vodcc import compress, ffmpeg
+from vodcc import compress, ffmpeg, log
 from vodcc.ffmpeg import VodccError
 from vodcc.options import OPTIONS, Settings
 from vodcc.pairing import Job, collect, pair
-from vodcc.process import NothingToDo, describe, format_size, process
+from vodcc.process import NothingToDo, describe, process
 from vodcc.subtitles import ENCODINGS, SubtitleInput
 
 
@@ -72,18 +72,20 @@ def find_jobs(inputs: list[Path]) -> list[Job]:
 class _Printer:
     def __init__(self) -> None:
         self.interactive = sys.stdout.isatty()
-        self.stage = ""
 
     def __call__(self, stage: str, done: float) -> None:
         if self.interactive:
             print(f"\r  {stage} {done:4.0%}   ", end="", flush=True)
-        elif stage != self.stage:
-            print(f"  {stage}...", flush=True)
-        self.stage = stage
 
     def end(self) -> None:
         if self.interactive:
             print("\r" + " " * 40 + "\r", end="")
+
+    def line(self, text: str) -> None:
+        """화면에 보여주고 기록 파일에도 남긴다."""
+        self.end()
+        print("\n".join("  " + part for part in text.splitlines()), flush=True)
+        log.write(text)
 
 
 def run_jobs(args: argparse.Namespace) -> int:
@@ -93,27 +95,25 @@ def run_jobs(args: argparse.Namespace) -> int:
     failed = 0
     for number, job in enumerate(jobs, 1):
         print(f"[{number}/{len(jobs)}] {job.video.name}")
+        log.write(f"[{number}/{len(jobs)}] {job.video}")
         for source in job.subtitles if settings.merges else []:
             source.offset_ms = round(args.offset * 1000)
             source.language = args.lang
             source.encoding = args.encoding
-            print(f"  + {source.path.name}" + (" (회차로 짐작한 짝)" if job.guessed else ""))
+            if job.guessed:
+                print(f"  이름이 달라 짐작한 짝입니다. 맞는지 확인하세요: {source.path.name}")
         printer = _Printer()
         try:
-            result = process(job, settings, printer)
+            result = process(job, settings, printer, log=printer.line)
         except NothingToDo as note:
-            printer.end()
-            print(f"  - {note}")
+            printer.line(f"건너뜀: {note}")
         except VodccError as error:
-            printer.end()
-            print(f"  x {error}")
+            printer.line(f"실패: {error}")
             failed += 1
         else:
             printer.end()
-            for warning in result.warnings:
-                print(f"  ! {warning}")
-            print(f"  완료: {result.output}\n  {format_size(result.original_size)} → "
-                  f"{format_size(result.output_size)}")
+            print(f"  저장 위치: {result.output}")
+    print(f"작업 기록: {log.log_dir()}")
     return 1 if failed else 0
 
 

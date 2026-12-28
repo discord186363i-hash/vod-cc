@@ -56,6 +56,8 @@ def test_merge_from_window(window, tmp_path):
     wait_until(lambda: window.runner is None)
     assert window.rows[0].status == "완료", window.rows[0].detail
     assert (folder / "쇼 1화_자막포함.mkv").exists()
+    assert "→" in window.table.item(0, 2).text()
+    assert "용량:" in window.log_view.toPlainText()
     window.start_button.click()  # 같은 설정이면 다시 만들지 않는다
     assert window.runner is None
     window.rows[0].job.subtitles[0].offset_ms = 500  # 싱크를 바꾸면 다시 만든다
@@ -72,7 +74,7 @@ def test_cancel_and_check(window, tmp_path):
     wait_until(lambda: window.runner is None)
     assert window.rows[0].status == "확인됨" and "감소" in window.rows[0].detail
     window.start_button.click()
-    wait_until(lambda: window.table.item(0, 2).text() != "대기")
+    wait_until(lambda: window.table.item(0, 3).text() != "대기")
     window.cancel_button.click()
     wait_until(lambda: window.runner is None)
     assert window.rows[0].status == "취소됨"

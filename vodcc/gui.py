@@ -10,16 +10,16 @@ from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
-    QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSplitter, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSplitter,
+    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from vodcc import compress, ffmpeg
-from vodcc.compress import Analysis
+from vodcc import compress, ffmpeg, log
+from vodcc.compress import Analysis, format_change, format_size
 from vodcc.ffmpeg import Cancelled, CancelToken, VodccError
 from vodcc.options import OPTIONS, Option, Settings
 from vodcc.pairing import VIDEO_EXTENSIONS, Job, collect, pair
-from vodcc.process import NothingToDo, describe, format_size, process
+from vodcc.process import NothingToDo, describe, process
 from vodcc.subtitles import ENCODINGS, LANGUAGE_NAMES, SUBTITLE_EXTENSIONS, SubtitleInput
 
 STYLE = """
@@ -33,6 +33,7 @@ QGroupBox { font-weight: bold; }
 class Row:
     job: Job
     status: str = "대기"
+    sizes: str = ""  # 용량 칸. 작업이 끝나면 "전 → 후"가 된다
     detail: str = ""
     output: Path | None = None
     done_with: str = ""  # 완료했을 때의 설정. 설정이 바뀌면 다시 만들 수 있다
@@ -56,6 +57,7 @@ class Worker(QObject):
 
     updated = Signal(object, str, str)  # Row, 상태, 자세한 내용
     progressed = Signal(object, str, float)
+    logged = Signal(str)
     finished = Signal()
 
     def __init__(self, rows: list[Row], settings: Settings, check_only: bool) -> None:
@@ -66,10 +68,11 @@ class Worker(QObject):
         self.cancel = CancelToken()
 
     def run(self) -> None:
-        for row in self.rows:
+        for number, row in enumerate(self.rows, 1):
             if self.cancel.cancelled:
                 self.updated.emit(row, "취소됨", "")
                 continue
+            self._log(f"[{number}/{len(self.rows)}] {row.job.video.name}")
             try:
                 status, detail = self._check(row) if self.check_only else self._process(row)
             except Cancelled:
@@ -80,8 +83,14 @@ class Worker(QObject):
                 status, detail = "실패", str(error)
             except Exception as error:  # 한 파일의 문제로 나머지 작업까지 멈추지 않게 한다
                 status, detail = "실패", f"예상하지 못한 오류: {error}"
+            if status != "완료":
+                self._log(f"{status}: {detail}" if detail else status)
             self.updated.emit(row, status, detail)
         self.finished.emit()
+
+    def _log(self, line: str) -> None:
+        log.write(line)
+        self.logged.emit(line)
 
     def _progress(self, row: Row):
         return lambda stage, done: self.progressed.emit(row, stage, done)
@@ -94,16 +103,17 @@ class Worker(QObject):
         if key not in row.analyses:
             report = self._progress(row)
             row.analyses[key] = compress.analyze(
-                info, self.settings, self.cancel, lambda done: report("화질 확인", done))
+                info, self.settings, self.cancel, lambda done: report("화질 확인", done), self._log)
+        row.sizes = "예상 " + format_change(info.size, row.analyses[key].predicted_size)
         return "확인됨", describe(row.analyses[key])
 
     def _process(self, row: Row) -> tuple[str, str]:
         analysis = row.analyses.get(analysis_key(row, self.settings))
-        result = process(row.job, self.settings, self._progress(row), self.cancel, analysis)
+        result = process(row.job, self.settings, self._progress(row), self.cancel, analysis, self._log)
         row.output = result.output
+        row.sizes = format_change(result.original_size, result.output_size)
         row.done_with = signature(row, self.settings)
-        lines = [f"{result.output.name}  ({format_size(result.original_size)} → "
-                 f"{format_size(result.output_size)})", *result.warnings]
+        lines = [f"{result.output.name}  {row.sizes}", *result.warnings]
         return "완료", "\n".join(lines)
 
 
@@ -203,8 +213,8 @@ class MainWindow(QMainWindow):
         buttons.addStretch()
         layout.addLayout(buttons)
 
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["영상", "자막", "상태"])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["영상", "자막", "용량", "상태"])
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().hide()
@@ -212,6 +222,7 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._show_selected)
         layout.addWidget(self.table, 1)
 
@@ -220,7 +231,7 @@ class MainWindow(QMainWindow):
         self.detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.detail)
 
-        self.subtitle_box = QGroupBox("선택한 영상의 자막")
+        self.subtitle_box = QWidget()
         box = QVBoxLayout(self.subtitle_box)
         note = QLabel("맨 위 자막이 기본으로 켜집니다. 싱크는 자막이 빨리 나오면 +, 늦게 나오면 − 로 맞추세요. "
                       "글자가 깨질 때만 글자 방식을 바꾸세요.")
@@ -240,7 +251,27 @@ class MainWindow(QMainWindow):
         self.add_subtitle = QPushButton("이 영상에 자막 추가")
         self.add_subtitle.clicked.connect(self._pick_subtitles)
         box.addWidget(self.add_subtitle, 0, Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(self.subtitle_box)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.subtitle_box, "선택한 영상의 자막")
+        self.tabs.addTab(self._build_log(), "작업 기록")
+        layout.addWidget(self.tabs)
+        return panel
+
+    def _build_log(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        help_text = QLabel("용량이 어떻게 변하는지 단계마다 보여줍니다. 기록은 이 컴퓨터에 날짜별 파일로도 저장됩니다.")
+        help_text.setWordWrap(True)
+        help_text.setProperty("role", "help")
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(5000)
+        self.log_view.setPlaceholderText("아직 기록이 없습니다. 시작을 누르면 여기에 나타납니다.")
+        open_logs = QPushButton("기록 폴더 열기")
+        open_logs.clicked.connect(self._open_logs)
+        layout.addWidget(help_text)
+        layout.addWidget(self.log_view, 1)
+        layout.addWidget(open_logs, 0, Qt.AlignmentFlag.AlignLeft)
         return panel
 
     def _build_options(self) -> QWidget:
@@ -380,10 +411,17 @@ class MainWindow(QMainWindow):
         names = ", ".join(s.path.name for s in row.job.subtitles) or "없음"
         if row.job.guessed:
             names = "확인 필요: " + names
-        for column, text in enumerate((row.job.video.name, names, row.status)):
+        for column, text in enumerate((row.job.video.name, names, row.sizes or self._file_size(row), row.status)):
             item = QTableWidgetItem(text)
             item.setToolTip(str(row.job.video) if column == 0 else row.detail or text)
             self.table.setItem(index, column, item)
+
+    @staticmethod
+    def _file_size(row: Row) -> str:
+        try:
+            return format_size(row.job.video.stat().st_size)
+        except OSError:
+            return ""
 
     def _selected(self) -> Row | None:
         indexes = {item.row() for item in self.table.selectedItems()}
@@ -476,7 +514,9 @@ class MainWindow(QMainWindow):
         if len(getattr(self, "option_rows", {})) == len(OPTIONS):
             mode = self.option_rows["mode"].value()
             self.compress_box.setVisible(mode != "merge")
-            self.option_rows["autoshow"].setVisible(mode != "compress")
+            self.option_rows["method"].setVisible(mode != "compress")
+            soft = self.option_rows["method"].value() == "soft"
+            self.option_rows["autoshow"].setVisible(mode != "compress" and soft)
 
     def _set_output(self, folder: Path | None) -> None:
         self.output_dir = folder
@@ -513,14 +553,16 @@ class MainWindow(QMainWindow):
                 self.stage.setText("이미 같은 설정으로 모두 끝냈습니다")
                 return
         for row in rows:
-            row.status, row.detail = "대기", ""
+            row.status, row.detail, row.sizes = "대기", "", ""
         self._fill_table()
+        self.tabs.setCurrentIndex(1)
         self.runner = QThread()
         self.worker = Worker(rows, settings, check_only)
         self.worker.moveToThread(self.runner)
         self.runner.started.connect(self.worker.run)
         self.worker.updated.connect(self._on_updated)
         self.worker.progressed.connect(self._on_progress)
+        self.worker.logged.connect(self.log_view.appendPlainText)
         self.worker.finished.connect(self._on_finished)
         self._refresh_buttons()
         self._show_selected()
@@ -535,7 +577,7 @@ class MainWindow(QMainWindow):
         order = self.worker.rows.index(row) + 1
         self.stage.setText(f"{order}/{len(self.worker.rows)}  {stage} {done:.0%}")
         self.progress.setValue(int(done * 1000))
-        self.table.item(self.rows.index(row), 2).setText(f"{stage} {done:.0%}")
+        self.table.item(self.rows.index(row), 3).setText(f"{stage} {done:.0%}")
 
     def _on_updated(self, row: Row, status: str, detail: str) -> None:
         row.status, row.detail = status, detail
@@ -574,6 +616,11 @@ class MainWindow(QMainWindow):
         output = row.output if row and row.output else next((r.output for r in self.rows if r.output), None)
         if output:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(output.parent)))
+
+    def _open_logs(self) -> None:
+        folder = log.log_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def closeEvent(self, event) -> None:
         if self.runner:

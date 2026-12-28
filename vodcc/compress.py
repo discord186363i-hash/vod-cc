@@ -6,7 +6,7 @@ import re
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from vodcc import ffmpeg
@@ -32,6 +32,8 @@ class Codec:
 CODECS = {
     "h265": Codec("libx265", {"fast": "fast", "medium": "medium", "slow": "slow"},
                   {"high": 20, "balanced": 23, "small": 26}, (14, 34)),
+    "h264": Codec("libx264", {"fast": "fast", "medium": "medium", "slow": "slow"},
+                  {"high": 18, "balanced": 21, "small": 24}, (12, 32)),
     "av1": Codec("libsvtav1", {"fast": "8", "medium": "6", "slow": "4"},
                  {"high": 26, "balanced": 32, "small": 38}, (16, 54)),
 }
@@ -59,13 +61,39 @@ class Analysis:
         return self.saving >= MIN_SAVING
 
 
+def format_size(size: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit in ("B", "KB") else f"{size:.1f} {unit}"
+        size /= 1024
+    raise AssertionError
+
+
+def format_change(before: int, after: int) -> str:
+    """10.0 MB → 4.0 MB (60% 감소)"""
+    change = 1 - after / before if before else 0.0
+    if abs(change) < 0.005:
+        note = "거의 같음"
+    else:
+        note = f"{abs(change):.0%} {'감소' if change > 0 else '증가'}"
+    return f"{format_size(before)} → {format_size(after)} ({note})"
+
+
+def format_score(metric: str, score: float) -> str:
+    return f"화질 {score:.1f}점" if metric == "VMAF" else f"화질 SSIM {score:.3f}"
+
+
 def video_args(info: MediaInfo, settings: Settings, crf: int) -> list[str]:
     codec = CODECS[settings.codec]
     if not ffmpeg.has_encoder(codec.encoder):
         raise VodccError(f"설치된 FFmpeg가 {settings.codec.upper()} 압축을 지원하지 않습니다.")
     video = info.videos[0]
     source_format = video.get("pix_fmt", "yuv420p")
-    if codec.encoder == "libsvtav1":
+    if codec.encoder == "libx264":
+        if is_hdr(info):
+            raise VodccError("HDR 영상은 H.264로 압축하면 색이 바래집니다. 압축 방식을 H.265나 AV1로 바꿔 주세요.")
+        pixel_format = "yuv420p"  # 기본 플레이어는 8비트 H.264만 재생한다
+    elif codec.encoder == "libsvtav1":
         pixel_format = "yuv420p10le"
     elif source_format in _X265_FORMATS:
         pixel_format = source_format
@@ -77,6 +105,23 @@ def video_args(info: MediaInfo, settings: Settings, crf: int) -> list[str]:
         args += ["-x265-params", "log-level=error"]
         if settings.container == "mp4":
             args += ["-tag:v", "hvc1"]  # 애플 기기에서 재생되려면 필요하다
+    return args + _color_args(video)
+
+
+def burn_args(info: MediaInfo, settings: Settings) -> list[str]:
+    """용량은 신경 쓰지 않고 자막만 새길 때의 설정. 화질을 넉넉하게 잡는다."""
+    ten_bit = "10" in info.videos[0].get("pix_fmt", "")
+    # 어디서나 재생되는 H.264를 쓰되, 10비트·HDR은 색이 망가지지 않게 H.265로 둔다.
+    codec = "h265" if ten_bit or is_hdr(info) else "h264"
+    return video_args(info, replace(settings, codec=codec, speed="medium"), 18)
+
+
+def is_hdr(info: MediaInfo) -> bool:
+    return info.videos[0].get("color_transfer") in ("smpte2084", "arib-std-b67")
+
+
+def _color_args(video: dict) -> list[str]:
+    args = []
     for option, key in (("-color_primaries", "color_primaries"), ("-color_trc", "color_transfer"),
                         ("-colorspace", "color_space")):
         if video.get(key) not in (None, "unknown", "reserved"):
@@ -87,7 +132,7 @@ def video_args(info: MediaInfo, settings: Settings, crf: int) -> list[str]:
 def warnings_for(info: MediaInfo) -> list[str]:
     video = info.videos[0]
     notes = []
-    if video.get("color_transfer") in ("smpte2084", "arib-std-b67"):
+    if is_hdr(info):
         notes.append("HDR 영상입니다. 돌비 비전·HDR10+의 장면별 밝기 정보는 압축하면 사라질 수 있습니다.")
     if video.get("field_order") in ("tt", "bb", "tb", "bt"):
         notes.append("방송용(비월 주사) 영상이라 압축 후 가로줄이 보일 수 있습니다. 결과를 꼭 확인해 주세요.")
@@ -102,13 +147,15 @@ def samples_of(duration: float) -> list[tuple[float, float]]:
 
 
 def analyze(info: MediaInfo, settings: Settings, cancel: CancelToken | None = None,
-            on_progress: Callable[[float], None] | None = None) -> Analysis:
+            on_progress: Callable[[float], None] | None = None,
+            log: Callable[[str], None] = lambda line: None) -> Analysis:
     """영상 일부를 실제로 압축해 압축 강도(CRF), 예상 용량, 예상 시간을 구한다."""
     if info.duration <= 0:
         raise VodccError("영상 길이를 알 수 없어 예상 용량을 계산할 수 없습니다.")
     codec = CODECS[settings.codec]
     crf = codec.start_crf[settings.quality]
     use_vmaf = ffmpeg.has_filter("libvmaf")
+    metric = "VMAF" if use_vmaf else "SSIM"
     target = TARGET_VMAF[settings.quality] if use_vmaf else None
     samples = samples_of(info.duration)
     tried: dict[int, tuple[float, float, float]] = {}
@@ -122,6 +169,9 @@ def analyze(info: MediaInfo, settings: Settings, cancel: CancelToken | None = No
                 source_video += size
             elif index not in dropped:
                 source_other += size
+    def predict(encoded: float) -> int:
+        return int(info.size * (encoded + source_other) / (source_video + source_other))
+
     if not source_video:
         raise VodccError("영상 데이터를 읽을 수 없어 예상 용량을 계산할 수 없습니다.")
 
@@ -134,6 +184,8 @@ def analyze(info: MediaInfo, settings: Settings, cancel: CancelToken | None = No
                     on_progress(min(base + done / MAX_TRIES, 1.0))
 
             tried[value] = _try_crf(info, settings, value, samples, use_vmaf, Path(folder), cancel, step)
+            log(f"화질 확인 {len(tried)}회: 압축 강도 {value} → {format_score(metric, tried[value][0])}, "
+                f"예상 {format_change(info.size, predict(tried[value][1]))}")
             return tried[value][0]
 
         if target is None:
@@ -143,12 +195,11 @@ def analyze(info: MediaInfo, settings: Settings, cancel: CancelToken | None = No
 
     score, encoded, seconds = tried[crf]
     sampled = sum(length for _, length in samples)
-    ratio = (encoded + source_other) / (source_video + source_other)
     if on_progress:
         on_progress(1.0)
     return Analysis(
-        crf=crf, metric="VMAF" if use_vmaf else "SSIM", score=score,
-        original_size=info.size, predicted_size=int(info.size * ratio),
+        crf=crf, metric=metric, score=score,
+        original_size=info.size, predicted_size=predict(encoded),
         predicted_seconds=seconds / sampled * info.duration,
         target_met=target is None or score >= target,
     )

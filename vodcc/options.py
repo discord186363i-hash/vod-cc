@@ -58,12 +58,23 @@ OPTIONS: tuple[Option, ...] = (
         ),
     ),
     Option(
+        "method", "자막 넣는 방법", "재생할 프로그램에 맞춰 고릅니다.",
+        (
+            Choice("soft", "따로 넣기 (추천)",
+                   "화질 손실이 없고 빠르며, 자막을 켜고 끌 수 있습니다. VLC·팟플레이어처럼 자막을 지원하는 "
+                   "프로그램용입니다. Windows 기본 플레이어에서는 안 보일 수 있습니다."),
+            Choice("burn", "영상에 새기기",
+                   "Windows 기본 플레이어를 포함해 어디서나 보입니다. 맨 위 자막 하나를 화면에 새기며, 끌 수 "
+                   "없습니다. 영상을 다시 만들어야 해서 오래 걸리고 용량이 달라집니다."),
+        ),
+    ),
+    Option(
         "autoshow", "자막 표시", "영상을 열었을 때 자막이 바로 보일지 정합니다.",
         (
             Choice("on", "자동으로 켜기 (추천)",
                    "목록 맨 위의 자막이 기본으로 켜집니다. 재생 중에 끌 수 있습니다."),
             Choice("off", "꺼진 상태로 넣기",
-                   "자막은 들어 있지만, 재생 프로그램에서 직접 켜야 보입니다."),
+                   "자막은 들어 있지만, 재생 프로그램에서 직접 켜야 보입니다. MKV에서만 됩니다."),
         ),
     ),
     Option(
@@ -89,7 +100,10 @@ OPTIONS: tuple[Option, ...] = (
         "codec", "압축 방식", "영상을 압축하는 기술입니다.",
         (
             Choice("h265", "H.265 (추천)",
-                   "용량이 잘 줄고, 최근 10년 안의 기기 대부분에서 재생됩니다."),
+                   "용량이 잘 줄고 최근 기기 대부분에서 재생됩니다. Windows 기본 플레이어는 추가 코덱이 "
+                   "필요할 수 있습니다."),
+            Choice("h264", "H.264",
+                   "Windows 기본 플레이어를 포함해 거의 모든 기기에서 재생됩니다. 대신 용량은 덜 줄어듭니다."),
             Choice("av1", "AV1",
                    "보통 H.265보다 더 작아집니다. 오래된 TV·휴대폰에서는 재생되지 않을 수 있습니다."),
         ),
@@ -135,6 +149,7 @@ def _default(key: str):
 class Settings:
     mode: str = _default("mode")
     container: str = _default("container")
+    method: str = _default("method")
     autoshow: str = _default("autoshow")
     existing: str = _default("existing")
     quality: str = _default("quality")
@@ -152,6 +167,10 @@ class Settings:
     @property
     def merges(self) -> bool:
         return self.mode in ("merge", "both")
+
+    @property
+    def burns(self) -> bool:
+        return self.merges and self.method == "burn"
 
     @property
     def compresses(self) -> bool:

@@ -171,6 +171,68 @@ def test_cancel_cleans_up(tmp_path):
     assert folder_files(tmp_path) == before
 
 
+def frame(path, when):
+    """그 시각의 화면을 회색 점 640x360개로 읽는다."""
+    return subprocess.run([tool("ffmpeg"), "-v", "error", "-i", str(path), "-ss", str(when), "-frames:v", "1",
+                           "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                          capture_output=True, check=True).stdout
+
+
+def changed(first, second):
+    """화면 아래쪽(자막 자리)에서 크게 달라진 점의 수."""
+    start = 640 * 240
+    return sum(abs(a - b) > 60 for a, b in zip(first[start:], second[start:]))
+
+
+@pytest.mark.parametrize("name,text", [("a.smi", SMI), ("a.srt", SRT), ("a.ass", ASS.replace("{\\an8}", ""))])
+def test_burned_subtitle_is_visible_at_the_right_time(tmp_path, name, text):
+    source = make_plain(tmp_path / "영상 [테스트]'1화, 특수:문자.mkv" if tool("ffmpeg")[-4:] != ".exe"
+                        else tmp_path / "영상 [테스트]'1화, 특수문자.mkv")
+    lines = []
+    result = process(Job(source, [subtitle(tmp_path, name, text)]), Settings(method="burn", container="mp4"),
+                     log=lines.append)
+    info = probe(result.output)
+    assert info.videos[0]["codec_name"] == "h264" and info.videos[0]["pix_fmt"] == "yuv420p"
+    assert changed(frame(source, 0.8), frame(result.output, 0.8)) == 0  # 자막이 나오기 전
+    assert changed(frame(source, 1.5), frame(result.output, 1.5)) > 300  # 자막이 나오는 동안
+    assert changed(frame(source, 2.7), frame(result.output, 2.7)) == 0  # 자막이 사라진 뒤
+    assert "_자막새김" in result.output.name
+    assert not info.subtitles  # MP4는 자막을 끌 수 없어 겹쳐 보이므로 넣지 않는다
+
+
+def make_plain(path):
+    return make_video(path, "-vf", "drawbox=c=gray:t=fill", "-c:v", "libx264", "-c:a", "aac")
+
+
+def test_burn_keeps_other_languages_switched_off_in_mkv(video, tmp_path):
+    result = process(Job(video, [subtitle(tmp_path, "a.smi", SMI)]), Settings(method="burn"))
+    (english,) = probe(result.output).subtitles
+    assert english["tags"]["language"] == "eng" and english["disposition"]["default"] == 0
+
+
+def test_mp4_cannot_switch_subtitles_off_and_says_so(video, tmp_path):
+    result = process(Job(video, [subtitle(tmp_path, "a.srt", SRT)]), Settings(container="mp4", autoshow="off"))
+    assert any("꺼진 상태로" in warning for warning in result.warnings)
+
+
+def test_burn_and_compress_together(video, tmp_path):
+    settings = Settings(mode="both", method="burn", codec="h264", speed="fast", quality="small")
+    result = process(Job(video, [subtitle(tmp_path, "a.srt", SRT)]), settings)
+    assert result.compressed and result.output.name.endswith("_자막새김_압축.mkv")
+    assert probe(result.output).videos[0]["codec_name"] == "h264"
+
+
+def test_log_shows_how_size_changes(tmp_path):
+    video = make_video(tmp_path / "a.mp4", seconds=40)
+    lines = []
+    result = process(Job(video), Settings(mode="compress", speed="fast"), log=lines.append)
+    text = "\n".join(lines)
+    assert "원본:" in text and "화질 확인 1회" in text and "선택:" in text
+    assert sum("지금까지" in line for line in lines) >= 3
+    assert "감소" in lines[-1] and lines[-1].startswith("용량:")
+    assert result.output_size < result.original_size
+
+
 def test_search_finds_largest_passing_crf():
     for best in (16, 23, 30):
         tried = {}
@@ -191,7 +253,7 @@ def test_every_option_is_described(capsys):
             assert choice.description in printed and len(choice.description) > 10
 
 
-def test_cli_folder(tmp_path, capsys):
+def test_cli_folder(tmp_path, capsys, private_log):
     for number in (1, 2):
         make_video(tmp_path / "시즌" / f"쇼 {number}화.mp4", seconds=5)
         subtitle(tmp_path / "시즌", f"쇼 {number}화.srt", SRT, "cp949")
@@ -199,3 +261,5 @@ def test_cli_folder(tmp_path, capsys):
     assert folder_files(tmp_path / "결과") == ["쇼 1화_자막포함.mkv", "쇼 2화_자막포함.mkv"]
     assert first_cue(tmp_path / "결과" / "쇼 1화_자막포함.mkv") == pytest.approx(1.5, abs=0.002)
     assert ffmpeg.probe(tmp_path / "결과" / "쇼 2화_자막포함.mkv").subtitles
+    (saved,) = private_log.iterdir()
+    assert saved.read_text(encoding="utf-8").count("용량:") == 2

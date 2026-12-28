@@ -178,19 +178,23 @@ def _float(value, default: float = 0.0) -> float:
 
 
 def run(args: list[str], *, duration: float = 0.0,
-        on_progress: Callable[[float], None] | None = None,
-        cancel: CancelToken | None = None, loglevel: str = "error") -> tuple[str, int]:
-    """FFmpeg를 실행하고 (로그, 처리한 프레임 수)를 돌려준다. on_progress에는 0~1을 넘긴다."""
+        on_progress: Callable[[float, int], None] | None = None,
+        cancel: CancelToken | None = None, loglevel: str = "error",
+        cwd: Path | None = None) -> tuple[str, int]:
+    """FFmpeg를 실행하고 (로그, 처리한 프레임 수)를 돌려준다.
+
+    on_progress에는 진행률(0~1)과 지금까지 저장한 크기를 넘긴다.
+    """
     if cancel:
         cancel.check()
     command = [tool("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-loglevel", loglevel,
                "-nostats", "-progress", "pipe:1", *args]
-    frames = 0
+    frames = written = 0
     # 로그가 많아도 파이프가 막히지 않도록 stderr는 임시 파일로 받는다.
     with tempfile.TemporaryFile() as log:
         process = subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
-            encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
+            encoding="utf-8", errors="replace", creationflags=NO_WINDOW, cwd=cwd,
         )
         if cancel:
             cancel.attach(process)
@@ -199,9 +203,11 @@ def run(args: list[str], *, duration: float = 0.0,
                 key, _, value = line.strip().partition("=")
                 if key == "frame" and value.strip().isdigit():
                     frames = int(value)
+                elif key == "total_size" and value.strip().isdigit():
+                    written = int(value)
                 elif key == "out_time_us" and duration > 0 and on_progress:
                     done = _float(value) / 1_000_000 / duration
-                    on_progress(min(max(done, 0.0), 1.0))
+                    on_progress(min(max(done, 0.0), 1.0), written)
             process.wait()
         finally:
             if process.poll() is None:
