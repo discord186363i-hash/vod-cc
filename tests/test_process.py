@@ -200,6 +200,17 @@ def test_burned_subtitle_is_visible_at_the_right_time(tmp_path, name, text):
     assert not info.subtitles  # MP4는 자막을 끌 수 없어 겹쳐 보이므로 넣지 않는다
 
 
+def test_burned_hangul_is_not_replaced_by_boxes(tmp_path):
+    """한글 글꼴을 못 찾으면 모든 글자가 똑같은 네모로 그려진다. 다른 글자는 다르게 보여야 한다."""
+    source = make_plain(tmp_path / "a.mkv")
+    shots = []
+    for text in ("가가가가", "를를를를"):
+        srt = f"1\n00:00:01,000 --> 00:00:03,000\n{text}\n"
+        result = process(Job(source, [subtitle(tmp_path, "a.srt", srt)]), Settings(method="burn"))
+        shots.append(frame(result.output, 2))
+    assert changed(*shots) > 100
+
+
 def make_plain(path):
     return make_video(path, "-vf", "drawbox=c=gray:t=fill", "-c:v", "libx264", "-c:a", "aac")
 

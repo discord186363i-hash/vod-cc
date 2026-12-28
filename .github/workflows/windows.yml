@@ -44,13 +44,6 @@ jobs:
           dist/VOD-CC/vodcc-cli.exe run check --mode both --speed fast
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if (-not (Get-ChildItem check -Filter "a_*.mkv")) { throw "결과 파일이 없습니다" }
-          # 한글이 깨지지 않고 새겨지는지 눈으로 볼 수 있게 한 장면을 남긴다.
-          New-Item -ItemType Directory burn, preview | Out-Null
-          Copy-Item check/a.mp4 burn/a.mp4
-          [IO.File]::WriteAllText("$PWD/burn/a.srt", "1`n00:00:01,000 --> 00:00:03,000`n안녕하세요, 자막입니다`n")
-          dist/VOD-CC/vodcc-cli.exe run burn --method burn --container mp4
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          ffmpeg/ffmpeg.exe -v error -ss 2 -i (Get-ChildItem burn -Filter "a_*.mp4").FullName -frames:v 1 preview/burn.png
           $app = Start-Process dist/VOD-CC/VOD-CC.exe -PassThru
           Start-Sleep 8
           if ($app.HasExited) { throw "화면이 바로 꺼졌습니다" }
@@ -59,8 +52,3 @@ jobs:
         with:
           name: VOD-CC-windows
           path: dist/VOD-CC
-      - uses: actions/upload-artifact@v4
-        with:
-          name: preview
-          path: preview
-          retention-days: 7
