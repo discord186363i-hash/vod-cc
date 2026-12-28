@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vodcc"
+version = "0.1.0"
+description = "영상과 자막을 한 파일로 합치고, 화질을 유지하며 용량을 줄이는 프로그램"
+requires-python = ">=3.10"
+dependencies = ["PySide6-Essentials>=6.6"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-xdist>=3"]
+
+[project.scripts]
+vodcc = "vodcc.cli:main"
+
+[project.gui-scripts]
+vodcc-gui = "vodcc.gui:main"
+
+[tool.setuptools]
+packages = ["vodcc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
